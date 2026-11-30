@@ -58,7 +58,8 @@ func rerunFailed(ctx context.Context, opts *options, scanConfig testjson.ScanCon
 
 	rec := newFailureRecorderFromExecution(scanConfig.Execution)
 	for attempts := 0; rec.count() > 0 && attempts < opts.rerunFailsMaxAttempts; attempts++ {
-		testjson.PrintSummary(opts.stdout, scanConfig.Execution, testjson.SummarizeNone)
+		testjson.PrintSummaryWithPolicy(
+			opts.stdout, scanConfig.Execution, testjson.SummarizeNone, opts.recoveredPolicy.Policy())
 		opts.stdout.Write([]byte("\n")) //nolint:errcheck
 
 		nextRec := newFailureRecorder(scanConfig.Handler)

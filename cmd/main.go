@@ -56,6 +56,7 @@ func setupFlags(name string) (*pflag.FlagSet, *options) {
 		junitTestCaseClassnameFormat: &junitFieldFormatValue{},
 		junitTestSuiteNameFormat:     &junitFieldFormatValue{},
 		postRunHookCmd:               &commandValue{},
+		recoveredPolicy:              newRecoveredPolicyValue(),
 		stdout:                       color.Output,
 		stderr:                       color.Error,
 	}
@@ -135,6 +136,8 @@ func setupFlags(name string) (*pflag.FlagSet, *options) {
 		"write a report to the file, of the tests that were rerun")
 	flags.BoolVar(&opts.rerunFailsRunRootCases, "rerun-fails-run-root-test", false,
 		"rerun the entire root testcase when any of its subtests fail, instead of only the failed subtest")
+	flags.Var(opts.recoveredPolicy, "rerun-fails-policy",
+		"policy for tests that failed and then passed on a rerun: ignore, allow, or reject")
 
 	flags.BoolVar(&opts.debug, "debug", false, "enabled debug logging")
 	flags.BoolVar(&opts.version, "version", false, "show version and exit")
@@ -208,6 +211,7 @@ type options struct {
 	rerunFailsReportFile         string
 	rerunFailsRunRootCases       bool
 	rerunFailsAbortOnDataRace    bool
+	recoveredPolicy              *recoveredPolicyValue
 	packages                     []string
 	watch                        bool
 	watchClear                   bool
@@ -336,13 +340,21 @@ func run(opts *options) error {
 }
 
 func finishRun(opts *options, exec *testjson.Execution, exitErr error) error {
-	testjson.PrintSummary(opts.stdout, exec, opts.hideSummary.value)
+	policy := opts.recoveredPolicy.Policy()
+	testjson.PrintSummaryWithPolicy(opts.stdout, exec, opts.hideSummary.value, policy)
 
 	if err := writeJUnitFile(opts, exec); err != nil {
 		return fmt.Errorf("failed to write junit file: %w", err)
 	}
 	if err := postRunHook(opts, exec); err != nil {
 		return fmt.Errorf("post run command failed: %w", err)
+	}
+
+	// A test that failed and then passed on a rerun is accepted by the
+	// RecoveredPolicyAllow policy, but must fail the run when the
+	// RecoveredPolicyReject policy is used.
+	if exitErr == nil && policy == testjson.RecoveredPolicyReject && exec.Report(policy).RecoveredCount() > 0 {
+		return exitError{num: 1}
 	}
 	return exitErr
 }

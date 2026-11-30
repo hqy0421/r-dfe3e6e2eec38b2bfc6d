@@ -66,13 +66,33 @@ func NewSummary(value string) (Summary, bool) {
 
 // PrintSummary of a test Execution. Prints a section for each summary type
 // followed by a DONE line to out.
+//
+// PrintSummary preserves the historical behaviour, treating every failed
+// attempt as a failure even when a later run passed. Use
+// PrintSummaryWithPolicy to allow or reject tests that recovered on a rerun.
 func PrintSummary(out io.Writer, execution *Execution, opts Summary) {
+	PrintSummaryWithPolicy(out, execution, opts, RecoveredPolicyIgnore)
+}
+
+// PrintSummaryWithPolicy is like PrintSummary, but uses policy to decide how
+// tests that failed and then passed on a later run are reported.
+func PrintSummaryWithPolicy(out io.Writer, execution *Execution, opts Summary, policy RecoveredPolicy) {
 	execSummary := newExecSummary(execution, opts)
+	report := execution.Report(policy)
+
 	if opts.Includes(SummarizeSkipped) {
 		writeTestCaseSummary(out, execSummary, formatSkipped())
 	}
 	if opts.Includes(SummarizeFailed) {
-		writeTestCaseSummary(out, execSummary, formatFailed())
+		conf := formatFailed()
+		conf.getter = func(executionSummary) []TestCase {
+			return report.FailedTestCases()
+		}
+		writeTestCaseSummary(out, execSummary, conf)
+
+		if len(report.Recovered) > 0 {
+			writeRecoveredSummary(out, execSummary, report.Recovered)
+		}
 	}
 
 	errors := execution.Errors()
@@ -80,13 +100,45 @@ func PrintSummary(out io.Writer, execution *Execution, opts Summary) {
 		writeErrorSummary(out, errors)
 	}
 
-	fmt.Fprintf(out, "\n%s %d tests%s%s%s in %s\n",
+	fmt.Fprintf(out, "\n%s %d tests%s%s%s%s in %s\n",
 		formatExecStatus(execution),
 		execution.Total(),
 		formatTestCount(len(execution.Skipped()), "skipped", ""),
-		formatTestCount(len(execution.Failed()), "failure", "s"),
+		formatTestCount(report.FailureCount(), "failure", "s"),
+		formatTestCount(report.RecoveredCount(), "recovered", ""),
 		formatTestCount(countErrors(errors), "error", "s"),
 		FormatDurationAsSeconds(execution.Elapsed(), 3))
+}
+
+// writeRecoveredSummary prints the tests that failed and then passed on a later
+// run. The output of the last failed attempt is included, because the passing
+// run has no output to show.
+func writeRecoveredSummary(out io.Writer, execution executionSummary, conclusions []Conclusion) {
+	withColor := color.YellowString
+	fmt.Fprintln(out, "\n=== "+withColor("Recovered"))
+	for idx, conclusion := range conclusions {
+		tc := conclusion.TestCase
+		fmt.Fprintf(out, "=== %s: %s %s%s (%s)\n",
+			withColor("RECOVERED"),
+			RelativePackagePath(tc.Package),
+			tc.Test,
+			formatRunID(tc.RunID),
+			FormatDurationAsSeconds(tc.Elapsed, 2))
+
+		output := conclusion.TestCase
+		if lastFailed, ok := conclusion.LastFailedAttempt(); ok {
+			output = lastFailed
+		}
+		for _, line := range execution.OutputLines(output) {
+			if isFramingLine(line, tc.Test.Name()) {
+				continue
+			}
+			fmt.Fprint(out, line)
+		}
+		if _, isNoOutput := execution.(*noOutputSummary); !isNoOutput && idx+1 != len(conclusions) {
+			fmt.Fprintln(out)
+		}
+	}
 }
 
 func formatTestCount(count int, category string, pluralize string) string {

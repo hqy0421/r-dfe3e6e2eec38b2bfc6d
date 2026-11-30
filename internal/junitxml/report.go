@@ -51,6 +51,11 @@ type JUnitTestCase struct {
 	Properties  *JUnitProperties  `xml:"properties,omitempty"`
 	SkipMessage *JUnitSkipMessage `xml:"skipped,omitempty"`
 	Failure     *JUnitFailure     `xml:"failure,omitempty"`
+	// FlakyFailure contains the output of a test that failed and then passed
+	// on a later run, when the RecoveredPolicy allows recovered tests. It uses
+	// the element name introduced by the Maven Surefire plugin, so that CI
+	// systems can report the test as passing while keeping the failure visible.
+	FlakyFailure *JUnitFailure `xml:"flakyFailure,omitempty"`
 }
 
 // JUnitSkipMessage contains the reason why a testcase was skipped.
@@ -84,6 +89,9 @@ type Config struct {
 	FormatTestCaseClassname FormatFunc
 	HideEmptyPackages       bool
 	HideSkippedTests        bool
+	// RecoveredPolicy decides how tests that failed and then passed on a later
+	// run are reported. The zero value preserves the historical behaviour.
+	RecoveredPolicy testjson.RecoveredPolicy
 	// This is used for tests to have a consistent timestamp
 	customTimestamp string
 	customElapsed   string
@@ -103,6 +111,7 @@ func Write(out io.Writer, exec *testjson.Execution, cfg Config) error {
 func generate(exec *testjson.Execution, cfg Config) JUnitTestSuites {
 	cfg = configWithDefaults(cfg)
 	version := goVersion()
+	report := exec.Report(cfg.RecoveredPolicy)
 
 	total := exec.Total()
 	if cfg.HideSkippedTests && len(exec.Skipped()) > 0 {
@@ -112,7 +121,7 @@ func generate(exec *testjson.Execution, cfg Config) JUnitTestSuites {
 	suites := JUnitTestSuites{
 		Name:     cfg.ProjectName,
 		Tests:    total,
-		Failures: len(exec.Failed()),
+		Failures: report.FailureCount(),
 		Errors:   len(exec.Errors()),
 		Time:     formatDurationAsSeconds(exec.Elapsed()),
 	}
@@ -137,8 +146,8 @@ func generate(exec *testjson.Execution, cfg Config) JUnitTestSuites {
 			Tests:      pkg.Total,
 			Time:       formatDurationAsSeconds(pkg.Elapsed()),
 			Properties: packageProperties(version),
-			TestCases:  packageTestCases(pkg, cfg.FormatTestCaseClassname),
-			Failures:   len(pkg.Failed),
+			TestCases:  packageTestCases(pkgname, pkg, report, cfg.FormatTestCaseClassname),
+			Failures:   packageFailureCount(pkgname, pkg, report),
 			Skipped:    len(pkg.Skipped),
 			Timestamp:  cfg.customTimestamp,
 		}
@@ -193,7 +202,12 @@ func goVersion() string {
 	return strings.TrimPrefix(strings.TrimSpace(string(out)), "go version ")
 }
 
-func packageTestCases(pkg *testjson.Package, formatClassname FormatFunc) []JUnitTestCase {
+func packageTestCases(
+	pkgname string,
+	pkg *testjson.Package,
+	report testjson.Report,
+	formatClassname FormatFunc,
+) []JUnitTestCase {
 	cases := []JUnitTestCase{}
 
 	if pkg.TestMainFailed() {
@@ -207,11 +221,42 @@ func packageTestCases(pkg *testjson.Package, formatClassname FormatFunc) []JUnit
 		cases = append(cases, jtc)
 	}
 
-	for _, tc := range pkg.Failed {
-		jtc := newJUnitTestCase(tc, formatClassname)
+	failed := report.FailedForPackage(pkgname)
+	recovered := report.RecoveredForPackage(pkgname)
+
+	failedIDs := make(map[testjson.TestIdentity]struct{}, len(failed))
+	for _, conclusion := range failed {
+		failedIDs[conclusion.Identity()] = struct{}{}
+	}
+
+	for _, conclusion := range failed {
+		jtc := newJUnitTestCase(conclusion.TestCase, formatClassname)
 		jtc.Failure = &JUnitFailure{
 			Message:  "Failed",
-			Contents: strings.Join(pkg.OutputLines(tc), ""),
+			Contents: strings.Join(pkg.OutputLines(conclusion.TestCase), ""),
+		}
+		cases = append(cases, jtc)
+	}
+
+	for _, conclusion := range recovered {
+		jtc := newJUnitTestCase(conclusion.TestCase, formatClassname)
+		last, ok := conclusion.LastFailedAttempt()
+		if !ok {
+			last = conclusion.TestCase
+		}
+		failure := &JUnitFailure{
+			Message:  "Recovered",
+			Type:     "recovered",
+			Contents: strings.Join(pkg.OutputLines(last), ""),
+		}
+		if report.Policy == testjson.RecoveredPolicyReject {
+			// The policy rejects recovered tests, so they must be reported as
+			// failures to stay consistent with the exit status.
+			jtc.Failure = failure
+		} else {
+			// The policy allows recovered tests, so report the test as passing
+			// while keeping the failed attempt visible.
+			jtc.FlakyFailure = failure
 		}
 		cases = append(cases, jtc)
 	}
@@ -225,10 +270,45 @@ func packageTestCases(pkg *testjson.Package, formatClassname FormatFunc) []JUnit
 	}
 
 	for _, tc := range pkg.Passed {
+		if report.Policy != testjson.RecoveredPolicyIgnore && isFailedOrRecovered(failedIDs, recovered, tc) {
+			// The failing attempt of this test is reported above. It also
+			// appears in Passed because a later run passed.
+			continue
+		}
 		jtc := newJUnitTestCase(tc, formatClassname)
 		cases = append(cases, jtc)
 	}
 	return cases
+}
+
+// packageFailureCount returns the number of testcases in the suite that carry a
+// failure element. It preserves the historical value when the policy is
+// RecoveredPolicyIgnore.
+func packageFailureCount(pkgname string, pkg *testjson.Package, report testjson.Report) int {
+	switch report.Policy {
+	case testjson.RecoveredPolicyIgnore:
+		return len(pkg.Failed)
+	case testjson.RecoveredPolicyReject:
+		return len(report.FailedForPackage(pkgname)) + len(report.RecoveredForPackage(pkgname))
+	default:
+		return len(report.FailedForPackage(pkgname))
+	}
+}
+
+func isFailedOrRecovered(
+	ids map[testjson.TestIdentity]struct{},
+	recovered []testjson.Conclusion,
+	tc testjson.TestCase,
+) bool {
+	if _, ok := ids[tc.Identity()]; ok {
+		return true
+	}
+	for _, conclusion := range recovered {
+		if conclusion.Identity() == tc.Identity() {
+			return true
+		}
+	}
+	return false
 }
 
 func newJUnitTestCase(tc testjson.TestCase, formatClassname FormatFunc) JUnitTestCase {

@@ -20,6 +20,41 @@ func newHideSummaryValue() *hideSummaryValue {
 	return &hideSummaryValue{value: testjson.SummarizeAll}
 }
 
+// recoveredPolicyValue is a flag value which parses a testjson.RecoveredPolicy.
+type recoveredPolicyValue struct {
+	value testjson.RecoveredPolicy
+}
+
+func newRecoveredPolicyValue() *recoveredPolicyValue {
+	return &recoveredPolicyValue{value: testjson.RecoveredPolicyIgnore}
+}
+
+func (p *recoveredPolicyValue) Set(raw string) error {
+	policy, err := testjson.ParseRecoveredPolicy(raw)
+	if err != nil {
+		return err
+	}
+	p.value = policy
+	return nil
+}
+
+func (p *recoveredPolicyValue) Type() string {
+	return "policy"
+}
+
+func (p *recoveredPolicyValue) String() string {
+	return p.value.String()
+}
+
+// Policy returns the parsed policy. A nil value is treated as the default
+// ignore policy.
+func (p *recoveredPolicyValue) Policy() testjson.RecoveredPolicy {
+	if p == nil {
+		return testjson.RecoveredPolicyIgnore
+	}
+	return p.value
+}
+
 func readAsCSV(val string) ([]string, error) {
 	if val == "" {
 		return nil, nil

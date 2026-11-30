@@ -7,6 +7,7 @@ import (
 	"os"
 	"path"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,4 +153,102 @@ func Test_encodeAttributes(t *testing.T) {
 			assert.DeepEqual(t, tt.want, got)
 		})
 	}
+}
+
+const (
+	flakyPkg       = "example.com/flaky"
+	flakyTest      = "TestFailsRarely"
+	alwaysFailTest = "TestAlwaysFails"
+)
+
+// flakyRerunExecution scans the same tests twice: once where flakyTest fails,
+// and once where it passes, mirroring what --rerun-fails does.
+func flakyRerunExecution(t *testing.T, policy testjson.RecoveredPolicy) JUnitTestSuites {
+	t.Helper()
+	failRun := strings.Join([]string{
+		flakyEvent("fail", flakyTest),
+		flakyEvent("fail", alwaysFailTest),
+		packageEvent("fail"),
+	}, "")
+	passRun := strings.Join([]string{
+		flakyEvent("pass", flakyTest),
+		flakyEvent("fail", alwaysFailTest),
+		packageEvent("fail"),
+	}, "")
+
+	exec := createExecution(t, testjson.ScanConfig{Stdout: strings.NewReader(failRun)})
+	_, err := testjson.ScanTestOutput(testjson.ScanConfig{
+		Execution: exec,
+		RunID:     1,
+		Stdout:    strings.NewReader(passRun),
+	})
+	assert.NilError(t, err)
+
+	t.Setenv("GOVERSION", "go7.7.7")
+	return generate(exec, Config{
+		ProjectName:     "test",
+		RecoveredPolicy: policy,
+		customTimestamp: new(time.Time).Format(time.RFC3339),
+		customElapsed:   "2.1",
+	})
+}
+
+func flakyEvent(action, test string) string {
+	return fmt.Sprintf(`{"Action":%q,"Package":%q,"Test":%q,"Elapsed":0}`+"\n", action, flakyPkg, test)
+}
+
+func packageEvent(action string) string {
+	return fmt.Sprintf(`{"Action":%q,"Package":%q,"Elapsed":0.001}`+"\n", action, flakyPkg)
+}
+
+func findTestCase(suites JUnitTestSuites, name string) JUnitTestCase {
+	for _, suite := range suites.Suites {
+		for _, tc := range suite.TestCases {
+			if tc.Name == name {
+				return tc
+			}
+		}
+	}
+	return JUnitTestCase{}
+}
+
+func TestGenerate_RecoveredPolicy(t *testing.T) {
+	t.Run("ignore reports the failed attempt", func(t *testing.T) {
+		suites := flakyRerunExecution(t, testjson.RecoveredPolicyIgnore)
+		assert.Equal(t, suites.Failures, 3)
+		tc := findTestCase(suites, flakyTest)
+		assert.Assert(t, tc.Failure != nil)
+		assert.Assert(t, tc.FlakyFailure == nil)
+	})
+
+	t.Run("allow reports a flaky failure", func(t *testing.T) {
+		suites := flakyRerunExecution(t, testjson.RecoveredPolicyAllow)
+		assert.Equal(t, suites.Failures, 1)
+		tc := findTestCase(suites, flakyTest)
+		assert.Assert(t, tc.Failure == nil)
+		assert.Assert(t, tc.FlakyFailure != nil)
+		assert.Equal(t, tc.FlakyFailure.Message, "Recovered")
+		assert.Equal(t, tc.FlakyFailure.Type, "recovered")
+	})
+
+	t.Run("reject reports a failure", func(t *testing.T) {
+		suites := flakyRerunExecution(t, testjson.RecoveredPolicyReject)
+		assert.Equal(t, suites.Failures, 2)
+		tc := findTestCase(suites, flakyTest)
+		assert.Assert(t, tc.Failure != nil)
+		assert.Assert(t, tc.FlakyFailure == nil)
+	})
+}
+
+func TestGenerate_RecoveredPolicyDoesNotDuplicatePassed(t *testing.T) {
+	suites := flakyRerunExecution(t, testjson.RecoveredPolicyAllow)
+	count := 0
+	for _, suite := range suites.Suites {
+		for _, tc := range suite.TestCases {
+			if tc.Name == flakyTest {
+				count++
+			}
+		}
+	}
+	assert.Equal(t, count, 1, "the recovered test must appear exactly once")
 }

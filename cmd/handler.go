@@ -154,6 +154,7 @@ func writeJUnitFile(opts *options, execution *testjson.Execution) error {
 		FormatTestCaseClassname: opts.junitTestCaseClassnameFormat.Value(),
 		HideEmptyPackages:       opts.junitHideEmptyPackages,
 		HideSkippedTests:        opts.junitHideSkippedTests,
+		RecoveredPolicy:         opts.recoveredPolicy.Policy(),
 	})
 }
 
@@ -163,6 +164,9 @@ func postRunHook(opts *options, execution *testjson.Execution) error {
 		return nil
 	}
 	log.Debugf("exec: %s", command)
+
+	policy := opts.recoveredPolicy.Policy()
+	report := execution.Report(policy)
 
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdout = opts.stdout
@@ -174,8 +178,9 @@ func postRunHook(opts *options, execution *testjson.Execution) error {
 		"GOTESTSUM_JUNITFILE="+opts.junitFile,
 		fmt.Sprintf("GOTESTSUM_ELAPSED=%.3fs", execution.Elapsed().Seconds()),
 		fmt.Sprintf("TESTS_TOTAL=%d", execution.Total()),
-		fmt.Sprintf("TESTS_FAILED=%d", len(execution.Failed())),
+		fmt.Sprintf("TESTS_FAILED=%d", report.FailureCount()),
 		fmt.Sprintf("TESTS_SKIPPED=%d", len(execution.Skipped())),
+		fmt.Sprintf("TESTS_RECOVERED=%d", report.RecoveredCount()),
 		fmt.Sprintf("TESTS_ERRORS=%d", len(execution.Errors())),
 	)
 	return cmd.Run()

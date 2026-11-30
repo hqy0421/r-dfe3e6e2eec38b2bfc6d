@@ -254,3 +254,69 @@ func TestE2E_IgnoresWarnings(t *testing.T) {
 	)
 	golden.Assert(t, out, "e2e/expected/"+t.Name())
 }
+
+func TestE2E_RerunFails_RecoveredPolicy(t *testing.T) {
+	if testing.Short() {
+		t.Skip("too slow for short run")
+	}
+	t.Setenv("GITHUB_ACTIONS", "no")
+
+	type testCase struct {
+		name        string
+		policy      string
+		expectedErr string
+	}
+	fn := func(t *testing.T, tc testCase) {
+		tmpFile := fs.NewFile(t, t.Name()+"-seedfile", fs.WithContent("0"))
+		defer tmpFile.Remove()
+
+		envVars := osEnviron()
+		envVars["TEST_SEEDFILE"] = tmpFile.Path()
+		env.PatchAll(t, envVars)
+
+		flags, opts := setupFlags("gotestsum")
+		assert.NilError(t, flags.Parse([]string{
+			"-f=testname",
+			"--rerun-fails=4",
+			"--rerun-fails-policy=" + tc.policy,
+			"--packages=./testdata/e2e/flaky/",
+			"--", "-count=1", "-tags=testdata",
+		}))
+		opts.args = flags.Args()
+
+		bufStdout := new(bytes.Buffer)
+		opts.stdout = bufStdout
+		bufStderr := new(bytes.Buffer)
+		opts.stderr = bufStderr
+
+		err := run(opts)
+		if tc.expectedErr != "" {
+			assert.Error(t, err, tc.expectedErr)
+		} else {
+			assert.NilError(t, err)
+		}
+		out := text.ProcessLines(t, bufStdout,
+			text.OpRemoveSummaryLineElapsedTime,
+			text.OpRemoveTestElapsedTime,
+			filepath.ToSlash, // for windows
+		)
+		golden.Assert(t, out, "e2e/expected/"+t.Name())
+	}
+
+	var testCases = []testCase{
+		{
+			name:   "allow",
+			policy: "allow",
+		},
+		{
+			name:        "reject",
+			policy:      "reject",
+			expectedErr: "exit code 1",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			fn(t, tc)
+		})
+	}
+}

@@ -211,6 +211,27 @@ can be changed with `--rerun-fails-max-failures=n`.
 You may use the `--rerun-fails-abort-on-data-race` flag to abort the re-run if
 a data race is detected.
 
+By default a test that failed on the first run and passed on a re-run is still
+reported as a failure everywhere: in the summary, the JUnit XML file, the exit
+code, and the post-run hook. Use `--rerun-fails-policy` to change how these
+*recovered* tests are treated:
+
+* `ignore` (default) - keep the behaviour described above. Recovered tests are
+  not identified separately.
+* `allow` - treat a recovered test as passing. The exit code reflects only the
+  tests that are still failing, and the JUnit XML file marks the test case with a
+  `<flakyFailure>` element so the earlier failure stays visible. The summary
+  lists the recovered tests under a `Recovered` section, and the post-run hook
+  receives `TESTS_RECOVERED`.
+* `reject` - treat a recovered test as a failure. The run exits with a non-zero
+  status, the JUnit XML file reports a `<failure>`, and recovered tests are
+  included in `TESTS_FAILED`.
+
+All four consumers (summary, JUnit XML, exit status, and the post-run hook) use
+the same conclusion for each test, so they always agree. Nested subtests are
+counted once: when a parent test only recovers because one of its subtests
+recovered, only the subtest is reported.
+
 Note that using `--rerun-fails` may require the use of other flags, depending on
 how you specify args to `go test`:
 
